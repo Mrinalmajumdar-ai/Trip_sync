@@ -1,0 +1,8 @@
+{
+  "rewrites": [
+    {
+      "source": "/((?!api/|google-config\\.js|assets/).*)",
+      "destination": "/index.html"
+    }
+  ]
+}
