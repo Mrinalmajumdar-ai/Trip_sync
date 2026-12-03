@@ -8,8 +8,8 @@ Full-stack Indian tourism & hotel reservation platform built with **React + Tail
 
 | Layer | Files | Purpose |
 |---|---|---|
-| **Frontend (Modular React/Vite)** | [src/](file:///d:/project%20trip_sync/src/App.jsx) | Client-side router (`/`, `/stays/:id`, `/itineraries`, `/login`, `/signup`, `/account`, `/admin`), live API sync, loading/error states, 10-min hold timer, Razorpay test checkout |
-| **Frontend (Standalone HTML)** | [index.html](file:///d:/project%20trip_sync/index.html) | Self-contained Babel + React bundle kept in sync for instant browser preview |
+| **Frontend (Modular React/Vite)** | [index.html](file:///d:/project%20trip_sync/index.html), [src/](file:///d:/project%20trip_sync/src/App.jsx) | Vite entry + modular React app with client-side router (`/`, `/stays/:id`, `/itineraries`, `/login`, `/signup`, `/account`, `/admin`), live API sync, loading/error states, 10-min hold timer, Razorpay test checkout |
+| **Frontend (Standalone Fallback)** | [standalone.html](file:///d:/project%20trip_sync/standalone.html) | Self-contained Babel + React copy kept for quick single-file preview |
 | **Backend REST API** | [server/server.js](file:///d:/project%20trip_sync/server/server.js) | Express API for auth, search/date-overlap filtering/pagination, holds, ACID bookings, Razorpay payments/webhooks, and admin operations |
 | **ACID & Concurrency Engine** | [server/services/inventoryService.js](file:///d:/project%20trip_sync/server/services/inventoryService.js) | `mongoose.startSession()` + `withTransaction` + optimistic version lock + hold reclamation |
 | **Payment Verification** | [server/services/paymentService.js](file:///d:/project%20trip_sync/server/services/paymentService.js) | Razorpay Orders API (`rzp_test_*`) + HMAC-SHA256 checkout & webhook verification |
@@ -85,7 +85,37 @@ HTTP race test scripts against a running server (`http://localhost:5000`):
 
 ---
 
-## Deployment Guide
+## Deployment Guide (Render Backend + Vercel Frontend)
 
-- **Backend (Render / Railway)**: Use [render.yaml](file:///d:/project%20trip_sync/render.yaml) (`rootDir: server`, `startCommand: node server.js`). Set `MONGODB_URI`, `JWT_SECRET`, `CORS_ORIGIN` (your Vercel URL), and optional `RAZORPAY_*` keys.
-- **Frontend (Vercel)**: Connect the repo root (`npm run build`, output `dist`, SPA rewrites configured in [vercel.json](file:///d:/project%20trip_sync/vercel.json)). Set `VITE_API_BASE_URL=https://<your-render-service>.onrender.com/api`.
+### 1. MongoDB Atlas Network Access
+1. In **MongoDB Atlas → Network Access**, allow Render's outbound connections (`0.0.0.0/0` for Render free/starter tiers, or Render's static outbound IPs if using dedicated IPs).
+2. Ensure the connection string (`MONGODB_URI`) points to an Atlas replica set (required for ACID multi-document transactions).
+
+### 2. Deploy Backend on Render
+1. Push this repository to GitHub (make sure `server/.env` and `.env` remain excluded via `.gitignore`).
+2. In **Render Dashboard → New + → Web Service** (or **New + → Blueprint** using [render.yaml](file:///d:/project%20trip_sync/render.yaml)):
+   - **Root Directory**: `server`
+   - **Runtime**: `Node` (Node 20+)
+   - **Build Command**: `npm install`
+   - **Start Command**: `node server.js`
+   - **Health Check Path**: `/api/health`
+3. Add **Environment Variables** in Render:
+   - `MONGODB_URI`: your MongoDB Atlas SRV string
+   - `JWT_SECRET`: long random secret (auto-generated in `render.yaml`)
+   - `CORS_ORIGIN`: your Vercel URL(s), e.g. `https://your-app.vercel.app,https://*.vercel.app`
+   - `GOOGLE_CLIENT_ID`: your Google OAuth Web Client ID
+   - Optional: `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET`, `ADMIN_EMAILS`
+4. Copy your deployed Render URL (e.g. `https://tripsync-india-api.onrender.com`) and verify `https://tripsync-india-api.onrender.com/api/health` returns `"database":"connected"`.
+
+### 3. Deploy Frontend on Vercel
+1. In **Vercel Dashboard → Add New → Project**, import the same GitHub repository:
+   - **Framework Preset**: `Vite`
+   - **Root Directory**: `./` (repository root; SPA rewrites are configured in [vercel.json](file:///d:/project%20trip_sync/vercel.json))
+   - **Build Command**: `npm run build`
+   - **Output Directory**: `dist`
+2. Add **Environment Variables** in Vercel:
+   - `VITE_API_BASE_URL`: `https://<your-render-service>.onrender.com/api`
+   - `VITE_GOOGLE_CLIENT_ID` (optional if using [public/google-config.js](file:///d:/project%20trip_sync/public/google-config.js)): your Google OAuth Web Client ID
+3. After Vercel finishes building, add your `https://<your-app>.vercel.app` domain to:
+   - Render's `CORS_ORIGIN` environment variable
+   - Google Cloud Console → OAuth Client → **Authorized JavaScript origins** (if using Google Sign-In)

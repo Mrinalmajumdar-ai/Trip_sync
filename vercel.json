@@ -1,7 +1,10 @@
 {
+  "framework": "vite",
+  "buildCommand": "npm run build",
+  "outputDirectory": "dist",
   "rewrites": [
     {
-      "source": "/((?!api/|google-config\\.js|assets/).*)",
+      "source": "/((?!api/|google-config\\.js|standalone\\.html|assets/|favicon\\.ico).*)",
       "destination": "/index.html"
     }
   ]

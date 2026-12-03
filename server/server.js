@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import 'dotenv/config';
+import dotenv from 'dotenv';
 import mongoose from 'mongoose';
 import { DESTINATIONS, TRAVEL_LISTINGS, TESTIMONIALS, TRAVEL_ITINERARIES, FAQS } from '../src/data/travelData.js';
 import Booking from './models/booking.js';
@@ -35,7 +35,10 @@ import {
 } from './services/paymentService.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+dotenv.config({ path: path.resolve(__dirname, '.env') });
+dotenv.config({ path: path.resolve(__dirname, '../.env') });
 const app = express();
+app.set('trust proxy', 1);
 const PORT = process.env.PORT || 5000;
 const AUTH_SECRET = process.env.JWT_SECRET || 'tripsync-india-local-secret-change-in-prod';
 
@@ -43,15 +46,20 @@ function getConfiguredGoogleClientId() {
   if (process.env.GOOGLE_CLIENT_ID && !process.env.GOOGLE_CLIENT_ID.includes('YOUR_GOOGLE_CLIENT_ID')) {
     return process.env.GOOGLE_CLIENT_ID.trim();
   }
-  try {
-    const configPath = path.resolve(__dirname, '../google-config.js');
-    const content = fs.readFileSync(configPath, 'utf8');
-    const match = content.match(/TRIPSYNC_GOOGLE_CLIENT_ID\s*=\s*['"]([^'"]+)['"]/);
-    if (match && match[1] && !match[1].includes('YOUR_GOOGLE_CLIENT_ID')) {
-      return match[1].trim();
+  const candidates = [
+    path.resolve(__dirname, '../public/google-config.js'),
+    path.resolve(__dirname, '../google-config.js')
+  ];
+  for (const configPath of candidates) {
+    try {
+      const content = fs.readFileSync(configPath, 'utf8');
+      const match = content.match(/TRIPSYNC_GOOGLE_CLIENT_ID\s*=\s*['"]([^'"]+)['"]/);
+      if (match && match[1] && !match[1].includes('YOUR_GOOGLE_CLIENT_ID')) {
+        return match[1].trim();
+      }
+    } catch {
+      // Fallback when google-config.js is not present
     }
-  } catch {
-    // Fallback when google-config.js is not present
   }
   return '';
 }
@@ -132,8 +140,37 @@ function requireAuth(req, res, next) {
 }
 
 // Middleware
-const allowedOrigins = (process.env.CORS_ORIGIN || '').split(',').map(s => s.trim()).filter(Boolean);
-app.use(cors(allowedOrigins.length ? { origin: allowedOrigins, credentials: true } : {}));
+function normalizeOrigin(origin = '') {
+  return origin.trim().replace(/\/+$/, '');
+}
+
+function isOriginAllowed(requestOrigin, allowedPatterns) {
+  if (!requestOrigin || allowedPatterns.length === 0) return true;
+  const normalized = normalizeOrigin(requestOrigin);
+  return allowedPatterns.some(pattern => {
+    if (pattern === '*') return true;
+    if (pattern.includes('*')) {
+      const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+      return new RegExp(`^${escaped}$`, 'i').test(normalized);
+    }
+    return pattern.toLowerCase() === normalized.toLowerCase();
+  });
+}
+
+const allowedOrigins = (process.env.CORS_ORIGIN || '')
+  .split(',')
+  .map(normalizeOrigin)
+  .filter(Boolean);
+
+app.use(cors({
+  origin: (origin, callback) => {
+    if (isOriginAllowed(origin, allowedOrigins)) {
+      return callback(null, true);
+    }
+    return callback(new Error(`CORS blocked for origin: ${origin}`));
+  },
+  credentials: true
+}));
 app.use(express.json({
   verify: (req, _res, buf) => {
     if (req.originalUrl === '/api/payments/webhook') {
@@ -1084,6 +1121,6 @@ app.get('/api/health', (req, res) => {
 
 // Start Server
 app.listen(PORT, () => {
-  console.log(`🚀 TripSync India Backend API server running on http://localhost:5000`);
-  console.log(`👉 Test API: http://localhost:5000/api/listings`);
+  console.log(`🚀 TripSync India Backend API server running on port ${PORT}`);
+  console.log(`👉 Health check: http://localhost:${PORT}/api/health`);
 });

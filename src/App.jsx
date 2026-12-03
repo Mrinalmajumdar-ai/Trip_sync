@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import confetti from 'canvas-confetti';
 import { CURRENCIES, TRAVEL_LISTINGS, TRAVEL_ITINERARIES } from './data/travelData';
 import {
   subscribeNewsletter,
@@ -814,12 +815,14 @@ export function App() {
           onSuccess={(data) => {
             setBookingItem(null);
             setBookingSuccessData(data);
-            if (window.confetti) {
-              window.confetti({
+            try {
+              confetti({
                 particleCount: 120,
                 spread: 80,
                 origin: { y: 0.6 }
               });
+            } catch {
+              // Ignore confetti errors in headless/reduced environments
             }
           }}
         />
