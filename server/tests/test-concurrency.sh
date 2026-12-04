@@ -2,7 +2,7 @@
 # TripSync India — Concurrent Double-Booking Test (curl)
 # Usage: Start server first (`node server.js`), then run `bash tests/test-concurrency.sh`
 
-BASE_URL="http://localhost:5000/api"
+BASE_URL="https://trip-sync-52ds.onrender.com/api"
 PAYLOAD='{"itemId":"stay-1","roomId":"stay-1-rm-4","checkInDate":"2027-02-10","checkOutDate":"2027-02-12"}'
 
 echo "Firing 2 parallel hold requests for last available room (stay-1-rm-4)..."
