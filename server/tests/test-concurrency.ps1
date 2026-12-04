@@ -1,7 +1,7 @@
 # TripSync India — Concurrent Double-Booking Test (Windows PowerShell)
 # Usage: Start server first (`cd server; node server.js`), then run `.\tests\test-concurrency.ps1`
 
-$BaseUrl = "http://localhost:5000/api"
+$BaseUrl = "https://trip-sync-52ds.onrender.com/api"
 $Body = '{"itemId":"stay-1","roomId":"stay-1-rm-4","checkInDate":"2027-02-10","checkOutDate":"2027-02-12"}'
 
 Write-Host "Firing 2 parallel room hold requests for the last Royal Durbar Grand Suite..."
