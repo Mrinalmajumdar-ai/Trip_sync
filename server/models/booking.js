@@ -31,12 +31,23 @@ const bookingSchema = new mongoose.Schema({
   paymentProvider: { type: String, default: 'razorpay' },
   paymentStatus: {
     type: String,
-    enum: ['PENDING', 'PAID', 'FAILED'],
+    enum: ['PENDING', 'PAID', 'FAILED', 'REFUND_PENDING', 'REFUNDED'],
     default: 'PAID'
   },
   paymentOrderId: { type: String, default: '', index: true },
   paymentId: { type: String, default: '' },
-  paymentSignature: { type: String, default: '' }
+  paymentSignature: { type: String, default: '' },
+  refundId: { type: String, default: '' },
+  refundStatus: {
+    type: String,
+    enum: ['NONE', 'PENDING', 'PROCESSED', 'FAILED'],
+    default: 'NONE'
+  },
+  refundAmount: { type: Number, default: 0 },
+  refundPercent: { type: Number, default: 0 },
+  cancellationReason: { type: String, default: '' },
+  cancelledAt: { type: Date, default: null },
+  refundedAt: { type: Date, default: null }
 }, { timestamps: true });
 
 bookingSchema.index({ roomId: 1, status: 1, checkInDate: 1, checkOutDate: 1 });

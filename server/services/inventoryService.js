@@ -5,6 +5,7 @@ import RoomHold from '../models/roomHold.js';
 import Booking from '../models/booking.js';
 import Hotel from '../models/hotel.js';
 import { TRAVEL_LISTINGS } from '../../src/data/travelData.js';
+import { calculateRefundPolicy, issuePaymentRefund } from './paymentService.js';
 
 export const HOLD_DURATION_MS = 10 * 60 * 1000; // 10 minutes
 const MAX_LOCK_RETRIES = 5;
@@ -666,6 +667,179 @@ export async function finalizeBookingPayment({ orderId, paymentId = '', signatur
     }
     return existing;
   });
+}
+
+/**
+ * Restores room availability & bumps optimistic lock version when a booking is cancelled.
+ */
+async function restoreRoomSlotOnCancellation(booking, session) {
+  if (!booking.roomId) return null;
+  const inv = await RoomInventory.findOne({ roomId: booking.roomId }).session(session);
+  if (!inv) return null;
+
+  if (!booking.checkInDate) {
+    const nextAvail = Math.min(inv.totalRooms, inv.availableRooms + 1);
+    const updated = await RoomInventory.findOneAndUpdate(
+      { _id: inv._id, version: inv.version },
+      { $set: { availableRooms: nextAvail }, $inc: { version: 1 } },
+      { returnDocument: 'after', session }
+    );
+    if (!updated) {
+      throw new RetryableLockConflictError('Concurrent inventory update during cancellation; retrying.');
+    }
+    return updated;
+  }
+
+  // Dated bookings are excluded from getOverlappingUsageByRoom once status === CANCELLED; bump version for concurrent readers.
+  const bumped = await RoomInventory.findOneAndUpdate(
+    { _id: inv._id, version: inv.version },
+    { $inc: { version: 1 } },
+    { returnDocument: 'after', session }
+  );
+  if (!bumped) {
+    throw new RetryableLockConflictError('Concurrent inventory update during cancellation; retrying.');
+  }
+  return bumped;
+}
+
+/**
+ * Cancels a booking inside an ACID transaction, restores room inventory,
+ * computes policy refund, and triggers Razorpay refund when eligible.
+ */
+export async function cancelBookingWithRefund({
+  refCode,
+  requesterEmail = null,
+  isAdmin = false,
+  reason = ''
+}) {
+  const normalizedRef = String(refCode || '').trim().toUpperCase();
+  if (!normalizedRef) {
+    throw new ApiError(400, 'VALIDATION_ERROR', 'Booking reference code is required.');
+  }
+
+  const txResult = await withAcidTransaction(async (session) => {
+    const existing = await Booking.findOne({ refCode: normalizedRef }).session(session);
+    if (!existing) {
+      throw new ApiError(404, 'BOOKING_NOT_FOUND', `Booking "${normalizedRef}" was not found.`);
+    }
+
+    if (!isAdmin && requesterEmail && existing.guestEmail.toLowerCase() !== requesterEmail.trim().toLowerCase()) {
+      throw new ApiError(403, 'FORBIDDEN', 'You can only cancel bookings made under your own email address.');
+    }
+
+    if (existing.status === 'CANCELLED') {
+      throw new ApiError(409, 'ALREADY_CANCELLED', 'This booking has already been cancelled.');
+    }
+    if (existing.status === 'FAILED') {
+      throw new ApiError(409, 'CANNOT_CANCEL', 'Failed payment bookings are already closed and do not hold rooms.');
+    }
+
+    const policy = calculateRefundPolicy(existing);
+    const updatedInv = await restoreRoomSlotOnCancellation(existing, session);
+
+    existing.status = 'CANCELLED';
+    existing.cancellationReason = String(reason || '').trim().slice(0, 240);
+    existing.cancelledAt = new Date();
+    existing.refundPercent = policy.refundPercent;
+    existing.refundAmount = policy.refundAmount;
+
+    if (policy.refundAmount > 0) {
+      existing.paymentStatus = 'REFUND_PENDING';
+      existing.refundStatus = 'PENDING';
+    } else {
+      existing.refundStatus = 'NONE';
+    }
+
+    await existing.save({ session });
+    return {
+      bookingId: existing._id,
+      refCode: existing.refCode,
+      paymentId: existing.paymentId,
+      itemId: existing.itemId,
+      roomId: existing.roomId,
+      refundAmount: policy.refundAmount,
+      refundPercent: policy.refundPercent,
+      policyDescription: policy.policyDescription,
+      remainingAvailable: updatedInv?.availableRooms ?? null,
+      bookingObj: existing.toObject()
+    };
+  });
+
+  if (txResult.refundAmount <= 0) {
+    return {
+      booking: txResult.bookingObj,
+      refund: {
+        refundId: '',
+        amount: 0,
+        percent: txResult.refundPercent,
+        status: 'NONE',
+        simulated: false,
+        policyDescription: txResult.policyDescription
+      },
+      remainingAvailable: txResult.remainingAvailable
+    };
+  }
+
+  try {
+    const refund = await issuePaymentRefund({
+      paymentId: txResult.paymentId,
+      amountInr: txResult.refundAmount,
+      notes: {
+        bookingRef: txResult.refCode,
+        itemId: txResult.itemId,
+        reason: String(reason || 'Customer requested cancellation').slice(0, 120)
+      }
+    });
+
+    const updatedBooking = await Booking.findByIdAndUpdate(
+      txResult.bookingId,
+      {
+        $set: {
+          refundId: refund.refundId,
+          refundStatus: 'PROCESSED',
+          paymentStatus: 'REFUNDED',
+          refundedAt: new Date()
+        }
+      },
+      { returnDocument: 'after' }
+    ).lean();
+
+    return {
+      booking: updatedBooking,
+      refund: {
+        ...refund,
+        amountInr: txResult.refundAmount,
+        percent: txResult.refundPercent,
+        policyDescription: txResult.policyDescription
+      },
+      remainingAvailable: txResult.remainingAvailable
+    };
+  } catch (err) {
+    await Booking.findByIdAndUpdate(txResult.bookingId, {
+      $set: { refundStatus: 'FAILED' }
+    });
+    throw new ApiError(502, 'REFUND_FAILED', err.message || 'Booking cancelled and room restored, but payment refund failed.');
+  }
+}
+
+/**
+ * Updates refund fields from Razorpay refund webhook events (`refund.processed` / `refund.failed`).
+ */
+export async function applyRefundWebhook({ paymentId = '', refundId = '', success = true }) {
+  if (!paymentId && !refundId) return null;
+  const query = refundId ? { refundId } : { paymentId };
+  const update = success
+    ? {
+        $set: {
+          status: 'CANCELLED',
+          refundId,
+          refundStatus: 'PROCESSED',
+          paymentStatus: 'REFUNDED',
+          refundedAt: new Date()
+        }
+      }
+    : { $set: { refundStatus: 'FAILED' } };
+  return Booking.findOneAndUpdate(query, update, { returnDocument: 'after' }).lean();
 }
 
 /**

@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Icon } from './Icons';
-import { loginUser, signupUser, loginWithGoogle, getMyBookings } from '../services/api';
+import { loginUser, signupUser, loginWithGoogle, getMyBookings, getCancellationQuote, cancelBooking } from '../services/api';
 
 function getGoogleClientId() {
   const fromEnv = typeof import.meta !== 'undefined' && import.meta.env ? import.meta.env.VITE_GOOGLE_CLIENT_ID : '';
@@ -39,6 +39,10 @@ export const AuthPage = ({
   const [bookings, setBookings] = useState([]);
   const [loadingBookings, setLoadingBookings] = useState(false);
   const [bookingsError, setBookingsError] = useState('');
+  const [cancelTarget, setCancelTarget] = useState(null); // { booking, quote }
+  const [cancelReason, setCancelReason] = useState('');
+  const [cancellingRef, setCancellingRef] = useState('');
+  const [cancelFeedback, setCancelFeedback] = useState('');
 
   useEffect(() => {
     setMode(initialMode);
@@ -124,6 +128,49 @@ export const AuthPage = ({
       setBookingsError(err.message || 'Unable to load your bookings right now.');
     } finally {
       setLoadingBookings(false);
+    }
+  };
+
+  const handleOpenCancel = async (booking) => {
+    setCancelFeedback('');
+    setBookingsError('');
+    setCancelReason('');
+    setCancelTarget({ booking, quote: null, loadingQuote: true });
+    try {
+      const quote = await getCancellationQuote(booking.refCode);
+      setCancelTarget({ booking, quote, loadingQuote: false });
+    } catch {
+      setCancelTarget({
+        booking,
+        quote: {
+          refundPercent: booking.paymentStatus === 'PAID' ? 100 : 0,
+          refundAmount: booking.paymentStatus === 'PAID' ? booking.grandTotal : 0,
+          policyDescription: 'Standard cancellation policy applies.'
+        },
+        loadingQuote: false
+      });
+    }
+  };
+
+  const handleConfirmCancel = async () => {
+    if (!cancelTarget?.booking) return;
+    const refCode = cancelTarget.booking.refCode;
+    setCancellingRef(refCode);
+    setBookingsError('');
+    try {
+      const res = await cancelBooking(refCode, {
+        token: authToken,
+        email: currentUser?.email,
+        reason: cancelReason || 'Cancelled by traveler'
+      });
+      setCancelFeedback(res.message || `Booking ${refCode} cancelled.`);
+      setCancelTarget(null);
+      setCancelReason('');
+      await loadUserBookings();
+    } catch (err) {
+      setBookingsError(err.message || 'Unable to cancel booking right now.');
+    } finally {
+      setCancellingRef('');
     }
   };
 
@@ -215,8 +262,67 @@ export const AuthPage = ({
           </div>
 
           <div className="bg-white rounded-3xl border border-slate-200 p-6 sm:p-8 shadow-sm">
-            <h2 className="font-display text-xl font-extrabold text-slate-900 mb-1">Your Confirmed Bookings</h2>
-            <p className="text-xs text-slate-500 mb-6">Bookings made with {currentUser.email} are synced from MongoDB Atlas.</p>
+            <h2 className="font-display text-xl font-extrabold text-slate-900 mb-1">My Bookings & Refunds</h2>
+            <p className="text-xs text-slate-500 mb-6">Bookings made with {currentUser.email} are synced from MongoDB Atlas. Cancel anytime for policy refunds & instant room restoration.</p>
+
+            {cancelFeedback && (
+              <div className="mb-5 p-4 rounded-2xl bg-emerald-50 border border-emerald-200 text-xs font-bold text-emerald-800 flex items-center justify-between gap-2">
+                <span>✅ {cancelFeedback}</span>
+                <button type="button" onClick={() => setCancelFeedback('')} className="text-emerald-700 hover:underline">Dismiss</button>
+              </div>
+            )}
+
+            {cancelTarget && (
+              <div className="mb-6 p-5 rounded-2xl bg-amber-50 border border-amber-200 space-y-3">
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <h3 className="font-display text-sm font-extrabold text-slate-900">
+                      Confirm Cancellation — <span className="font-mono text-orange-600">{cancelTarget.booking.refCode}</span>
+                    </h3>
+                    <p className="text-xs text-slate-600 mt-0.5">{cancelTarget.booking.itemTitle}{cancelTarget.booking.roomName ? ` (${cancelTarget.booking.roomName})` : ''}</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setCancelTarget(null)}
+                    className="text-xs font-bold text-slate-500 hover:text-slate-800"
+                  >
+                    Close
+                  </button>
+                </div>
+
+                {cancelTarget.loadingQuote ? (
+                  <p className="text-xs text-slate-500">Calculating policy refund...</p>
+                ) : (
+                  <div className="bg-white rounded-xl p-3.5 border border-amber-200 text-xs space-y-1">
+                    <div className="flex items-center justify-between">
+                      <span className="text-slate-600">Eligible Refund ({cancelTarget.quote?.refundPercent ?? 0}%):</span>
+                      <span className="font-display font-extrabold text-emerald-700 text-sm">
+                        {cancelTarget.booking.currencySymbol || '₹'}{(cancelTarget.quote?.refundAmount ?? 0).toLocaleString('en-IN')}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-500">{cancelTarget.quote?.policyDescription}</p>
+                  </div>
+                )}
+
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <input
+                    type="text"
+                    value={cancelReason}
+                    onChange={(e) => setCancelReason(e.target.value)}
+                    placeholder="Reason for cancellation (optional)"
+                    className="flex-1 bg-white border border-amber-300 rounded-xl px-3 py-2 text-xs focus:outline-none focus:ring-2 focus:ring-orange-500"
+                  />
+                  <button
+                    type="button"
+                    disabled={!!cancellingRef}
+                    onClick={handleConfirmCancel}
+                    className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:bg-slate-400 text-white text-xs font-bold transition-colors"
+                  >
+                    {cancellingRef ? 'Processing Refund...' : 'Confirm Cancel & Refund'}
+                  </button>
+                </div>
+              </div>
+            )}
 
             {loadingBookings ? (
               <p className="text-sm text-slate-500 py-8 text-center">Loading your trips...</p>
@@ -240,46 +346,79 @@ export const AuthPage = ({
                       <th className="px-4 py-3">Experience & Room</th>
                       <th className="px-4 py-3">Dates / Stay</th>
                       <th className="px-4 py-3">Status</th>
-                      <th className="px-4 py-3">Payment</th>
+                      <th className="px-4 py-3">Payment / Refund</th>
                       <th className="px-4 py-3 text-right">Total</th>
+                      <th className="px-4 py-3 text-right">Actions</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {bookings.map((b) => (
-                      <tr key={b._id || b.refCode} className="hover:bg-slate-50/70">
-                        <td className="px-4 py-3.5 font-mono font-extrabold text-orange-600">{b.refCode}</td>
-                        <td className="px-4 py-3.5">
-                          <div className="font-bold text-slate-900">{b.itemTitle}</div>
-                          {b.roomName && <div className="text-[11px] font-semibold text-orange-600">{b.roomName}</div>}
-                          <div className="text-[11px] text-slate-400">{b.location}</div>
-                        </td>
-                        <td className="px-4 py-3.5 text-slate-600">
-                          {b.checkInDate ? (
-                            <>
-                              <div>{String(b.checkInDate).slice(0, 10)} → {String(b.checkOutDate).slice(0, 10)}</div>
-                              <div className="text-[11px] text-slate-400">{b.nights} night(s) • {b.guestCount} guest(s)</div>
-                            </>
-                          ) : (
-                            <span>{b.nights} night(s) • {b.guestCount} guest(s)</span>
-                          )}
-                        </td>
-                        <td className="px-4 py-3.5">
-                          <span className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold ${
-                            b.status === 'CONFIRMED'
-                              ? 'bg-emerald-100 text-emerald-700'
-                              : b.status === 'PENDING'
-                                ? 'bg-amber-100 text-amber-800'
-                                : 'bg-rose-100 text-rose-700'
-                          }`}>
-                            {b.status}
-                          </span>
-                        </td>
-                        <td className="px-4 py-3.5 font-semibold text-slate-600">{b.paymentStatus || 'PAID'}</td>
-                        <td className="px-4 py-3.5 text-right font-display font-extrabold text-slate-900">
-                          {b.currencySymbol || '₹'}{(b.grandTotal || 0).toLocaleString('en-IN')}
-                        </td>
-                      </tr>
-                    ))}
+                    {bookings.map((b) => {
+                      const canCancel = b.status === 'CONFIRMED' || b.status === 'PENDING';
+                      return (
+                        <tr key={b._id || b.refCode} className="hover:bg-slate-50/70">
+                          <td className="px-4 py-3.5 font-mono font-extrabold text-orange-600">{b.refCode}</td>
+                          <td className="px-4 py-3.5">
+                            <div className="font-bold text-slate-900">{b.itemTitle}</div>
+                            {b.roomName && <div className="text-[11px] font-semibold text-orange-600">{b.roomName}</div>}
+                            <div className="text-[11px] text-slate-400">{b.location}</div>
+                          </td>
+                          <td className="px-4 py-3.5 text-slate-600">
+                            {b.checkInDate ? (
+                              <>
+                                <div>{String(b.checkInDate).slice(0, 10)} → {String(b.checkOutDate).slice(0, 10)}</div>
+                                <div className="text-[11px] text-slate-400">{b.nights} night(s) • {b.guestCount} guest(s)</div>
+                              </>
+                            ) : (
+                              <span>{b.nights} night(s) • {b.guestCount} guest(s)</span>
+                            )}
+                          </td>
+                          <td className="px-4 py-3.5">
+                            <span className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold ${
+                              b.status === 'CONFIRMED'
+                                ? 'bg-emerald-100 text-emerald-700'
+                                : b.status === 'PENDING'
+                                  ? 'bg-amber-100 text-amber-800'
+                                  : b.status === 'CANCELLED'
+                                    ? 'bg-slate-200 text-slate-700'
+                                    : 'bg-rose-100 text-rose-700'
+                            }`}>
+                              {b.status}
+                            </span>
+                          </td>
+                          <td className="px-4 py-3.5">
+                            <div className={`font-semibold ${b.paymentStatus === 'REFUNDED' ? 'text-sky-700' : 'text-slate-600'}`}>
+                              {b.paymentStatus || 'PAID'}
+                            </div>
+                            {b.refundAmount > 0 && (
+                              <div className="text-[10px] text-sky-700 font-semibold">
+                                {b.currencySymbol || '₹'}{b.refundAmount.toLocaleString('en-IN')} ({b.refundPercent}%)
+                              </div>
+                            )}
+                            {b.refundId && (
+                              <div className="text-[10px] font-mono text-slate-400">{b.refundId}</div>
+                            )}
+                          </td>
+                          <td className="px-4 py-3.5 text-right font-display font-extrabold text-slate-900">
+                            {b.currencySymbol || '₹'}{(b.grandTotal || 0).toLocaleString('en-IN')}
+                          </td>
+                          <td className="px-4 py-3.5 text-right">
+                            {canCancel ? (
+                              <button
+                                type="button"
+                                onClick={() => handleOpenCancel(b)}
+                                className="px-3 py-1.5 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-[11px] font-bold transition-colors whitespace-nowrap"
+                              >
+                                Cancel & Refund
+                              </button>
+                            ) : (
+                              <span className="text-[11px] text-slate-400">
+                                {b.status === 'CANCELLED' ? 'Cancelled' : '—'}
+                              </span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>

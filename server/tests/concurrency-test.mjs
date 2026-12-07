@@ -1,6 +1,12 @@
-import 'dotenv/config';
+import dotenv from 'dotenv';
 import crypto from 'node:crypto';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import mongoose from 'mongoose';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+dotenv.config({ path: path.resolve(__dirname, '../.env') });
+dotenv.config({ path: path.resolve(__dirname, '../../.env') });
 import RoomInventory from '../models/roomInventory.js';
 import RoomHold from '../models/roomHold.js';
 import Booking from '../models/booking.js';
@@ -9,7 +15,8 @@ import {
   acquireRoomHold,
   releaseRoomHold,
   createAtomicBooking,
-  finalizeBookingPayment
+  finalizeBookingPayment,
+  cancelBookingWithRefund
 } from '../services/inventoryService.js';
 import {
   getRazorpayConfig,
@@ -159,6 +166,56 @@ async function run() {
     if (finalized.status !== 'CONFIRMED' || finalized.paymentStatus !== 'PAID') {
       throw new Error('Payment state transition failed!');
     }
+
+    // 7. Booking Cancellation, Refund Calculation & Inventory Restoration
+    const cancelRes = await cancelBookingWithRefund({
+      refCode: finalized.refCode,
+      requesterEmail: finalized.guestEmail,
+      isAdmin: false,
+      reason: 'Automated cancellation & refund verification'
+    });
+    console.log('7) Cancellation & Refund:', {
+      status: cancelRes.booking.status,
+      paymentStatus: cancelRes.booking.paymentStatus,
+      refundPercent: cancelRes.booking.refundPercent,
+      refundAmount: cancelRes.booking.refundAmount,
+      refundId: cancelRes.booking.refundId
+    });
+    if (
+      cancelRes.booking.status !== 'CANCELLED' ||
+      cancelRes.booking.paymentStatus !== 'REFUNDED' ||
+      cancelRes.booking.refundPercent !== 100 ||
+      cancelRes.booking.refundAmount !== finalized.grandTotal ||
+      !cancelRes.booking.refundId
+    ) {
+      throw new Error('Booking cancellation & refund state transition failed!');
+    }
+
+    // Double-cancel must reject with 409 ALREADY_CANCELLED
+    let doubleCancelCode = '';
+    try {
+      await cancelBookingWithRefund({
+        refCode: finalized.refCode,
+        requesterEmail: finalized.guestEmail
+      });
+    } catch (err) {
+      doubleCancelCode = err.code;
+    }
+    if (doubleCancelCode !== 'ALREADY_CANCELLED') {
+      throw new Error(`Expected ALREADY_CANCELLED on second cancel, got ${doubleCancelCode}`);
+    }
+
+    // Re-booking those exact dates must now succeed because cancellation restored slot availability
+    const rebook = await createAtomicBooking({
+      item: TEST_ITEM,
+      roomId: LAST_ROOM_ID,
+      checkInDate: '2027-01-05',
+      checkOutDate: '2027-01-07',
+      guestCount: 2,
+      guestName: 'Rebook Tester',
+      guestEmail: 'concurrency-test-rebook@tripsync.in'
+    });
+    console.log('8) Slot Restored & Re-Booked After Cancellation:', { refCode: rebook.booking.refCode });
 
     console.log('ALL_SUITE_TESTS_PASSED');
   } finally {

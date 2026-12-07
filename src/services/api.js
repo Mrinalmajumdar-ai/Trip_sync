@@ -317,6 +317,33 @@ export async function addAdminRoom(itemId, payload, token = '') {
   return res;
 }
 
+export async function adminCancelBooking(refCode, { token = '', reason = '' } = {}) {
+  return apiRequest(`/admin/bookings/${encodeURIComponent(refCode)}/cancel`, {
+    method: 'POST',
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    body: JSON.stringify({ reason })
+  });
+}
+
+export async function getCancellationQuote(refCode) {
+  const res = await apiRequest(`/bookings/${encodeURIComponent(refCode)}/cancellation-quote`);
+  return res.data;
+}
+
+export async function cancelBooking(refCode, { token = '', email = '', reason = '' } = {}) {
+  if (token) {
+    return apiRequest(`/auth/bookings/${encodeURIComponent(refCode)}/cancel`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ reason })
+    });
+  }
+  return apiRequest(`/bookings/${encodeURIComponent(refCode)}/cancel`, {
+    method: 'POST',
+    body: JSON.stringify({ email, reason })
+  });
+}
+
 export async function subscribeNewsletter(email) {
   try {
     return await apiRequest('/newsletter', {

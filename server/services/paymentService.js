@@ -114,3 +114,97 @@ export function verifyWebhookSignature(rawBodyString, headerSignature) {
   if (sigBuf.length !== expBuf.length) return false;
   return crypto.timingSafeEqual(sigBuf, expBuf);
 }
+
+/**
+ * Calculates cancellation refund percentage & INR amount based on hours before check-in.
+ * >= 48h (or undated): 100%, 24h-48h: 50%, < 24h: 0%. Unpaid PENDING bookings refund ₹0.
+ */
+export function calculateRefundPolicy(booking, now = new Date()) {
+  const grandTotal = Math.max(0, Math.round(Number(booking?.grandTotal) || 0));
+  if (!booking || booking.paymentStatus !== 'PAID' || grandTotal === 0) {
+    return {
+      refundPercent: 0,
+      refundAmount: 0,
+      policyTier: 'NO_CHARGE_PENDING',
+      policyDescription: 'Booking was not paid yet — cancelled with no charge.'
+    };
+  }
+
+  if (!booking.checkInDate) {
+    return {
+      refundPercent: 100,
+      refundAmount: grandTotal,
+      policyTier: 'FULL_REFUND',
+      policyDescription: '100% full refund eligible under standard cancellation policy.'
+    };
+  }
+
+  const hoursUntilCheckIn = (new Date(booking.checkInDate).getTime() - now.getTime()) / (1000 * 60 * 60);
+  if (hoursUntilCheckIn >= 48) {
+    return {
+      refundPercent: 100,
+      refundAmount: grandTotal,
+      policyTier: 'FULL_REFUND',
+      policyDescription: 'Free cancellation (48+ hours before check-in): 100% refund.'
+    };
+  }
+  if (hoursUntilCheckIn >= 24) {
+    return {
+      refundPercent: 50,
+      refundAmount: Math.round(grandTotal * 0.5),
+      policyTier: 'PARTIAL_REFUND',
+      policyDescription: 'Late cancellation (24–48 hours before check-in): 50% refund.'
+    };
+  }
+  return {
+    refundPercent: 0,
+    refundAmount: 0,
+    policyTier: 'NON_REFUNDABLE_WINDOW',
+    policyDescription: 'Within 24 hours of check-in: 0% refund per hotel policy (room still released).'
+  };
+}
+
+/**
+ * Issues a Razorpay refund (real API when live test keys & real pay_* ID exist,
+ * or deterministic sandbox test refund otherwise).
+ */
+export async function issuePaymentRefund({ paymentId = '', amountInr, notes = {} }) {
+  const amountPaise = Math.max(100, Math.round(Number(amountInr) * 100));
+  const cfg = getRazorpayConfig();
+  const isLiveRazorpayPayment = cfg.hasLiveTestKeys && paymentId && !paymentId.startsWith('pay_test_');
+
+  if (isLiveRazorpayPayment) {
+    const auth = Buffer.from(`${cfg.keyId}:${cfg.keySecret}`).toString('base64');
+    const res = await fetch(`https://api.razorpay.com/v1/payments/${encodeURIComponent(paymentId)}/refund`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Basic ${auth}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        amount: amountPaise,
+        speed: 'normal',
+        notes
+      })
+    });
+    const refund = await res.json();
+    if (!res.ok) {
+      throw new Error(refund?.error?.description || 'Failed to initiate Razorpay refund.');
+    }
+    return {
+      refundId: refund.id,
+      amount: refund.amount,
+      currency: refund.currency || 'INR',
+      status: refund.status || 'processed',
+      simulated: false
+    };
+  }
+
+  return {
+    refundId: `rfnd_test_${crypto.randomBytes(6).toString('hex')}`,
+    amount: amountPaise,
+    currency: 'INR',
+    status: 'processed',
+    simulated: true
+  };
+}

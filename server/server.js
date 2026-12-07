@@ -23,6 +23,8 @@ import {
   enrichListingsWithLiveInventory,
   createAtomicBooking,
   finalizeBookingPayment,
+  cancelBookingWithRefund,
+  applyRefundWebhook,
   createAdminHotel,
   addRoomToHotel
 } from './services/inventoryService.js';
@@ -31,7 +33,8 @@ import {
   createPaymentOrder,
   verifyPaymentSignature,
   signSimulatedTestPayment,
-  verifyWebhookSignature
+  verifyWebhookSignature,
+  calculateRefundPolicy
 } from './services/paymentService.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -385,6 +388,31 @@ app.get('/api/auth/bookings', requireAuth, async (req, res) => {
   } catch (error) {
     console.error('Error loading user bookings:', error);
     res.status(500).json({ success: false, message: 'Failed to load your bookings.' });
+  }
+});
+
+// POST /api/auth/bookings/:refCode/cancel (Cancel logged-in user's booking & process refund)
+app.post('/api/auth/bookings/:refCode/cancel', requireAuth, async (req, res) => {
+  try {
+    const result = await cancelBookingWithRefund({
+      refCode: req.params.refCode,
+      requesterEmail: req.user.email,
+      isAdmin: false,
+      reason: req.body?.reason || 'Cancelled by traveler'
+    });
+    res.json({
+      success: true,
+      message: result.refund.amount > 0 || result.refund.amountInr > 0
+        ? `Booking cancelled & refund of ₹${(result.refund.amountInr ?? result.booking.refundAmount).toLocaleString('en-IN')} initiated (${result.refund.refundId}).`
+        : 'Booking cancelled and room availability restored.',
+      data: result
+    });
+  } catch (error) {
+    if (error instanceof ApiError) {
+      return res.status(error.status).json({ success: false, code: error.code, message: error.message });
+    }
+    console.error('Auth booking cancel error:', error);
+    res.status(500).json({ success: false, message: 'Failed to cancel booking.' });
   }
 });
 
@@ -949,6 +977,16 @@ app.post('/api/payments/webhook', async (req, res) => {
       return res.json({ success: true, event, status: updated.status });
     }
 
+    if (event === 'refund.processed' || event === 'refund.failed') {
+      const refundEntity = req.body?.payload?.refund?.entity || {};
+      const updated = await applyRefundWebhook({
+        paymentId: refundEntity.payment_id || paymentId,
+        refundId: refundEntity.id || '',
+        success: event === 'refund.processed'
+      });
+      return res.json({ success: true, event, status: updated?.status || 'NOT_FOUND' });
+    }
+
     res.json({ success: true, event, ignored: true });
   } catch (error) {
     if (error instanceof ApiError) {
@@ -974,13 +1012,23 @@ app.get('/api/admin/overview', requireAdmin, async (req, res) => {
     ]);
 
     const hotels = allListings.filter(i => i.type === 'hotel');
+    const [bookingsCount, cancelledCount, refundedAgg] = await Promise.all([
+      Booking.countDocuments({}),
+      Booking.countDocuments({ status: 'CANCELLED' }),
+      Booking.aggregate([
+        { $match: { status: 'CANCELLED', refundAmount: { $gt: 0 } } },
+        { $group: { _id: null, total: { $sum: '$refundAmount' } } }
+      ])
+    ]);
     res.json({
       success: true,
       data: {
         stats: {
           hotelsCount: hotels.length,
           roomsCount: totalRooms,
-          bookingsCount: await Booking.countDocuments({}),
+          bookingsCount,
+          cancelledCount,
+          refundedTotalInr: refundedAgg[0]?.total || 0,
           activeHolds
         },
         hotels: hotels.map(h => ({
@@ -1049,6 +1097,100 @@ app.post('/api/admin/hotels/:itemId/rooms', requireAdmin, async (req, res) => {
     }
     console.error('Admin add room error:', error);
     res.status(500).json({ success: false, message: 'Failed to add room.' });
+  }
+});
+
+// POST /api/admin/bookings/:refCode/cancel (Admin cancels & issues refund)
+app.post('/api/admin/bookings/:refCode/cancel', requireAdmin, async (req, res) => {
+  try {
+    const result = await cancelBookingWithRefund({
+      refCode: req.params.refCode,
+      isAdmin: true,
+      reason: req.body?.reason || 'Cancelled via Admin Dashboard'
+    });
+    res.json({
+      success: true,
+      message: result.booking.refundAmount > 0
+        ? `Cancelled ${result.booking.refCode} & refunded ₹${result.booking.refundAmount.toLocaleString('en-IN')} (${result.booking.refundId}).`
+        : `Cancelled ${result.booking.refCode} and restored room inventory.`,
+      data: result
+    });
+  } catch (error) {
+    if (error instanceof ApiError) {
+      return res.status(error.status).json({ success: false, code: error.code, message: error.message });
+    }
+    console.error('Admin cancel booking error:', error);
+    res.status(500).json({ success: false, message: 'Failed to cancel booking.' });
+  }
+});
+
+// GET /api/bookings/:refCode/cancellation-quote
+app.get('/api/bookings/:refCode/cancellation-quote', async (req, res) => {
+  try {
+    const booking = await Booking.findOne({ refCode: req.params.refCode.trim().toUpperCase() }).lean();
+    if (!booking) {
+      return res.status(404).json({ success: false, code: 'BOOKING_NOT_FOUND', message: 'Booking reference not found.' });
+    }
+    const policy = calculateRefundPolicy(booking);
+    res.json({
+      success: true,
+      data: {
+        refCode: booking.refCode,
+        status: booking.status,
+        paymentStatus: booking.paymentStatus,
+        grandTotal: booking.grandTotal,
+        ...policy
+      }
+    });
+  } catch (error) {
+    console.error('Cancellation quote error:', error);
+    res.status(500).json({ success: false, message: 'Failed to calculate cancellation refund.' });
+  }
+});
+
+// POST /api/bookings/:refCode/cancel (Cancel via JWT or matching booking email)
+app.post('/api/bookings/:refCode/cancel', async (req, res) => {
+  try {
+    const authHeader = req.headers.authorization || '';
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : '';
+    let requesterEmail = (req.body?.email || '').trim().toLowerCase();
+
+    if (token) {
+      const { valid, expired, decoded } = inspectAuthToken(token);
+      if (expired) {
+        return res.status(401).json({ success: false, code: 'SESSION_EXPIRED', message: 'Your session has expired. Please log in again.' });
+      }
+      if (!valid || !decoded?.email) {
+        return res.status(401).json({ success: false, code: 'AUTH_INVALID', message: 'Invalid session token.' });
+      }
+      requesterEmail = decoded.email.toLowerCase();
+    } else if (!requesterEmail) {
+      return res.status(400).json({
+        success: false,
+        code: 'EMAIL_REQUIRED',
+        message: 'Please log in or provide the guest email used for this booking.'
+      });
+    }
+
+    const result = await cancelBookingWithRefund({
+      refCode: req.params.refCode,
+      requesterEmail,
+      isAdmin: false,
+      reason: req.body?.reason || 'Cancelled by guest'
+    });
+    res.json({
+      success: true,
+      message: result.booking.refundAmount > 0
+        ? `Booking cancelled & refund of ₹${result.booking.refundAmount.toLocaleString('en-IN')} initiated (${result.booking.refundId}).`
+        : 'Booking cancelled and room availability restored.',
+      data: result
+    });
+  } catch (error) {
+    if (error instanceof ApiError) {
+      return res.status(error.status).json({ success: false, code: error.code, message: error.message });
+    }
+    console.error('Booking cancel error:', error);
+    res.status(500).json({ success: false, message: 'Failed to cancel booking.' });
   }
 });
 
