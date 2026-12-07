@@ -78,10 +78,11 @@ HTTP race test scripts against a running server (`http://localhost:5000`):
 - `GET /api/listings?category=hotel&checkIn=2026-12-10&checkOut=2026-12-14&page=1&limit=12` — Date-overlap availability filtering, search, sorting & pagination
 - `GET /api/inventory/:itemId?checkIn=&checkOut=` — Live room counts & active checkout holds
 - `POST /api/holds` / `DELETE /api/holds/:holdToken` — Acquire & release 10-minute checkout locks
-- `POST /api/payments/create-order` / `POST /api/payments/verify` / `POST /api/payments/webhook` — Razorpay test orders & HMAC-SHA256 verification
+- `POST /api/payments/create-order` / `POST /api/payments/verify` / `POST /api/payments/webhook` — Razorpay test orders, HMAC-SHA256 verification, and `refund.processed` webhook updates
 - `POST /api/bookings` — Direct atomic booking inside ACID transaction
+- `GET /api/bookings/:refCode/cancellation-quote`, `POST /api/bookings/:refCode/cancel`, `POST /api/auth/bookings/:refCode/cancel` — Policy-based cancellation (`>=48h` 100%, `24-48h` 50%, `<24h` 0%), atomic room restoration, and Razorpay test refund (`CONFIRMED -> CANCELLED`, `PAID -> REFUNDED`)
 - `POST /api/auth/signup`, `POST /api/auth/login`, `POST /api/auth/google`, `GET /api/auth/me`, `GET /api/auth/bookings` — JWT & Google auth
-- `GET /api/admin/overview`, `POST /api/admin/hotels`, `POST /api/admin/hotels/:itemId/rooms` — Admin dashboard & inventory creation
+- `GET /api/admin/overview`, `POST /api/admin/hotels`, `POST /api/admin/hotels/:itemId/rooms`, `POST /api/admin/bookings/:refCode/cancel` — Admin dashboard, inventory creation & admin cancellation/refunds
 
 ---
 
